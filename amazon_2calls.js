@@ -90,61 +90,81 @@ function dedupeAds(ads) {
 // Used by smartBrandEnrichment to decide which ASINs to re-fetch.
 // ─────────────────────────────────────────────────────────────
 
+// At the top of your file (Node.js scope) — keep in sync with browser STOP_WORDS
+const WEAK_BRAND_WORDS = new Set([
+  "sports",
+  "water",
+  "premium",
+  "best",
+  "new",
+  "hot",
+  "portable",
+  "wireless",
+  "electric",
+  "digital",
+  "smart",
+  "professional",
+  "travel",
+  "outdoor",
+  "heavy",
+  "large",
+  "small",
+  "extra",
+  "super",
+  "ultra",
+  "mini",
+  "multi",
+  "auto",
+  "fast",
+  "quick",
+  "easy",
+  "simple",
+  "classic",
+  "original",
+  "natural",
+  "pure",
+  "fresh",
+  "soft",
+  "hard",
+  "light",
+  "high",
+  "low",
+  "long",
+  "short",
+  "wide",
+  "thin",
+  // ADD these which were missing:
+  "french",
+  "double",
+  "wall",
+  "vacuum",
+  "insulated",
+  "stainless",
+  "steel",
+  "press",
+  "coffee",
+  "maker",
+  "set",
+  "bottle",
+  "holder",
+  "stand",
+]);
+
 function titleBrandLooksWeak(title, extractedBrand) {
   if (!extractedBrand || extractedBrand === "Unknown") return true;
   if (!title) return true;
-
-  // If the extracted brand doesn't actually appear in the title,
-  // the heuristic grabbed the wrong word (e.g. "Sports" from
-  // "Sports Water Bottle 32oz" when real brand is "COKTIK")
   if (!title.toLowerCase().includes(extractedBrand.toLowerCase())) return true;
 
-  // Generic words that are never real brand names
-  const genericWords = [
-    "sports",
-    "water",
-    "premium",
-    "best",
-    "new",
-    "hot",
-    "portable",
-    "wireless",
-    "electric",
-    "digital",
-    "smart",
-    "professional",
-    "travel",
-    "outdoor",
-    "heavy",
-    "large",
-    "small",
-    "extra",
-    "super",
-    "ultra",
-    "mini",
-    "multi",
-    "auto",
-    "fast",
-    "quick",
-    "easy",
-    "simple",
-    "classic",
-    "original",
-    "natural",
-    "pure",
-    "fresh",
-    "soft",
-    "hard",
-    "light",
-    "heavy",
-    "high",
-    "low",
-    "long",
-    "short",
-    "wide",
-    "thin",
-  ];
-  if (genericWords.includes(extractedBrand.toLowerCase())) return true;
+  // Check every word of the extracted brand
+  const brandWords = extractedBrand.toLowerCase().split(/\s+/);
+  if (brandWords.every((w) => WEAK_BRAND_WORDS.has(w))) return true;
+
+  // Two plain-English capitalised words = probably not a brand
+  const parts = extractedBrand.split(/\s+/);
+  if (parts.length === 2) {
+    const bothGeneric = parts.every((p) => /^[A-Z][a-z]+$/.test(p));
+    if (bothGeneric) return true;
+  }
 
   return false;
 }
@@ -761,51 +781,24 @@ async function scrapePage(page, keyword, pageNum) {
         }
 
         const candidate = brandParts.join(" ");
-        return isValidBrand(candidate) ? candidate : null;
-      }
+        if (!isValidBrand(candidate)) return null;
 
-      function brandFromUrl(card) {
-        const link = card.querySelector("h2 a");
-        if (!link) return null;
-        const href = link.getAttribute("href") || "";
+        // NEW: reject if candidate is just generic descriptor words
+        // A real brand name should not be in the stop words list
+        // (catches cases where stop words list missed a word)
+        const candidateWords = candidate.toLowerCase().split(/\s+/);
+        if (candidateWords.every((w) => STOP_WORDS.has(w))) return null;
 
-        let slug = null;
-
-        const sspaMatch = href.match(/[?&]url=([^&]+)/);
-        if (sspaMatch) {
-          try {
-            const decoded = decodeURIComponent(sspaMatch[1]);
-            const m = decoded.match(/^\/([^/]+)\/dp\//);
-            if (m) slug = decodeURIComponent(m[1]);
-          } catch (_) {}
+        // NEW: real brands are usually capitalised oddly (COKTIK, JennLee, HydroFlask)
+        // or are a single non-dictionary word. If it's two plain English words, be skeptical.
+        if (brandParts.length === 2) {
+          const bothLookGeneric =
+            /^[A-Z][a-z]+$/.test(brandParts[0]) && // Looks like regular English word
+            /^[A-Z][a-z]+$/.test(brandParts[1]);
+          if (bothLookGeneric) return null; // e.g. "Small French", "Double Wall"
         }
 
-        if (!slug) {
-          const direct = href.match(/^\/([^/]+)\/dp\//);
-          if (direct) {
-            try {
-              slug = decodeURIComponent(direct[1]);
-            } catch (_) {
-              slug = direct[1];
-            }
-          }
-        }
-
-        if (!slug) return null;
-
-        const parts = slug.split("-");
-        const brandParts = [];
-        for (const part of parts) {
-          const clean = part.replace(/[^a-zA-Z0-9]/g, "");
-          if (!clean || clean.length < 2) break;
-          if (STOP_WORDS.has(clean.toLowerCase())) break;
-          if (/^\d/.test(clean)) break;
-          brandParts.push(clean);
-          if (brandParts.length >= 2) break;
-        }
-
-        const candidate = brandParts.join(" ");
-        return isValidBrand(candidate) ? candidate : null;
+        return candidate;
       }
 
       function brandFromDom(card) {
@@ -828,9 +821,8 @@ async function scrapePage(page, keyword, pageNum) {
 
       function extractBrand(title, card) {
         return (
-          brandFromTitle(title) ||
-          brandFromUrl(card) ||
-          brandFromDom(card) ||
+          brandFromDom(card) || // ← move DOM check FIRST (most reliable)
+          brandFromTitle(title) || // ← title heuristic second
           "Unknown"
         );
       }
