@@ -1,32 +1,68 @@
-const { chromium } = require("playwright");
+const { chromium } = require("playwright-extra");
+const stealth = require("puppeteer-extra-plugin-stealth");
 const fs = require("fs");
 const path = require("path");
 const { createObjectCsvWriter } = require("csv-writer");
 
+chromium.use(stealth());
+
 // ─────────────────────────────────────────────────────────────
-// CONFIG — edit these to control scraper behaviour
+// CONFIG
 // ─────────────────────────────────────────────────────────────
 
 const CONFIG = {
-  // Keywords to search for — grouped by category for easier analysis
-  keywords: [],
+  keywords: [], // fallback if no keywords.txt
 
-  pagesPerKeyword: 3, // how many search result pages per keyword
-  maxRetries: 3, // retry a page this many times on failure
-  minDelay: 3000, // minimum ms wait between pages
-  maxDelay: 7000, // maximum ms wait between pages
+  pagesPerKeyword: 1,   // page 1 only — that's where the money is
+  maxRetries: 3,
+  minDelay: 3000,
+  maxDelay: 7000,
 
-  // Set to true to do a second request to each product's detail page
-  // to get accurate brand + material + colour etc.
-  // This doubles your requests but gives perfect brand data.
+  // Phase 2 — visit each product page to get accurate brand
+  // Set to true once you have a proxy, false for now
   fetchProductDetails: false,
 
   outputDir: "./output",
-  headless: true, // set false to watch the browser
+  headless: false, // set true for production
 
-  // Optional proxy — set to e.g. "http://user:pass@host:port" or null
+  // Proxy — set to "http://user:pass@host:port" or null
   proxy: null,
 };
+
+// ─────────────────────────────────────────────────────────────
+// ROTATING USER AGENTS
+// Amazon sees a different browser identity every context
+// ─────────────────────────────────────────────────────────────
+
+const USER_AGENTS = [
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0",
+  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+];
+
+function randomUA() {
+  return USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)];
+}
+
+// ─────────────────────────────────────────────────────────────
+// AMAZON-OWNED BRANDS TO FILTER OUT
+// These are never prospects — Amazon runs their own ads for free
+// ─────────────────────────────────────────────────────────────
+
+const AMAZON_BRANDS = new Set([
+  "amazon", "amazonbasics", "amazon basics", "kindle", "echo",
+  "ring", "fire", "alexa", "audible", "whole foods", "zappos",
+  "solimo", "presto", "happy belly", "wickedly prime", "mama bear",
+]);
+
+function isAmazonBrand(brand) {
+  if (!brand) return false;
+  return AMAZON_BRANDS.has(brand.toLowerCase());
+}
 
 // ─────────────────────────────────────────────────────────────
 // UTILITIES
@@ -76,26 +112,38 @@ function dedupeAds(ads) {
 }
 
 // ─────────────────────────────────────────────────────────────
-// PRODUCT DETAIL PAGE SCRAPER
-// Fetches brand + extra attributes from the individual product
-// page. Only runs when CONFIG.fetchProductDetails = true.
+// BOT CHALLENGE HANDLER
+// Catches Amazon's "press button to continue" challenge page
 // ─────────────────────────────────────────────────────────────
 
-/**
- * Visits https://www.amazon.com/dp/<ASIN> and pulls:
- *   - Brand (from #bylineInfo or the product details table)
- *   - Material, Colour, Capacity (from the tech specs table)
- *
- * WHY THIS IS RELIABLE:
- * The product detail page has a structured table (#productDetails_techSpec_section_1
- * or #productOverview_feature_div) with labelled rows. These are filled by
- * the brand themselves when they list the item, so they're accurate.
- */
+async function checkForBotChallenge(page) {
+  const isChallenge = await page.evaluate(() => {
+    const body = document.body?.innerText?.toLowerCase() || "";
+    return (
+      body.includes("press and hold") ||
+      body.includes("press & hold") ||
+      body.includes("continue shopping") ||
+      body.includes("verify you're a human") ||
+      body.includes("automated access") ||
+      body.includes("robot or a human")
+    );
+  }).catch(() => false);
+
+  if (isChallenge) throw new Error("Bot challenge detected");
+}
+
+// ─────────────────────────────────────────────────────────────
+// PHASE 2 — PRODUCT DETAIL PAGE
+// Visits amazon.com/dp/ASIN to get accurate brand name
+// Only runs when CONFIG.fetchProductDetails = true
+// Uses ASIN cache so each product page is only visited once
+// ─────────────────────────────────────────────────────────────
+
 async function fetchProductDetails(context, asin) {
   const url = `https://www.amazon.com/dp/${asin}`;
   const page = await context.newPage();
 
-  // Block images/fonts to make this fast
+  // Block images/fonts/media — speeds up product page visits
   await page.route("**/*", (route) => {
     const type = route.request().resourceType();
     if (["image", "font", "media", "stylesheet"].includes(type)) route.abort();
@@ -104,17 +152,26 @@ async function fetchProductDetails(context, asin) {
 
   try {
     await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 });
-    await page.waitForTimeout(1500);
+    await sleep(randomDelay(1500, 3000));
+
+    // CAPTCHA check
+    const isCaptcha = await page
+      .locator("text=Enter the characters you see below")
+      .isVisible()
+      .catch(() => false);
+    if (isCaptcha) throw new Error("CAPTCHA on product page");
+
+    // Bot challenge check
+    await checkForBotChallenge(page);
 
     const details = await page.evaluate(() => {
       const result = {};
 
-      // ── BRAND from byline ──────────────────────────────────
-      // "#bylineInfo" is the "Visit the TILUCK Store" / "Brand: TILUCK" link
+      // #bylineInfo — "Visit the BRAND Store" or "Brand: BRAND"
+      // Most reliable brand source on Amazon, present on 95%+ of products
       const byline = document.querySelector("#bylineInfo");
       if (byline) {
         const text = byline.textContent.trim();
-        // Could be "Visit the TILUCK Store" or "Brand: TILUCK"
         const brandMatch =
           text.match(/Visit the (.+?) Store/i) ||
           text.match(/Brand:\s*(.+)/i) ||
@@ -122,67 +179,38 @@ async function fetchProductDetails(context, asin) {
         if (brandMatch) result.brand = brandMatch[1].trim();
       }
 
-      // ── TECH SPECS TABLE ───────────────────────────────────
-      // Amazon has 2–3 possible tables depending on category.
-      // We scan all of them and grab key→value pairs.
-      const tableSelectors = [
-        "#productDetails_techSpec_section_1", // electronics
-        "#productDetails_techSpec_section_2",
-        "#productDetails_detailBullets_sections1", // general
-        "#detailBullets_feature_div", // older layout
-        "#prodDetails .prodDetTable", // some categories
-      ];
+      // Fallback: product details table
+      if (!result.brand) {
+        const tableSelectors = [
+          "#productDetails_techSpec_section_1",
+          "#productDetails_techSpec_section_2",
+          "#productDetails_detailBullets_sections1",
+          "#detailBullets_feature_div",
+          "#prodDetails .prodDetTable",
+        ];
 
-      const specsMap = {};
-      for (const sel of tableSelectors) {
-        const table = document.querySelector(sel);
-        if (!table) continue;
-        const rows = table.querySelectorAll("tr");
-        rows.forEach((row) => {
-          const th = row.querySelector("th, .prodDetSectionEntry");
-          const td = row.querySelector("td, .prodDetAttrValue");
-          if (th && td) {
-            const key = th.textContent
-              .trim()
-              .replace(/\s+/g, " ")
-              .replace(/:$/, "");
-            const val = td.textContent.trim().replace(/\s+/g, " ");
-            specsMap[key] = val;
+        const specsMap = {};
+        for (const sel of tableSelectors) {
+          const table = document.querySelector(sel);
+          if (!table) continue;
+          table.querySelectorAll("tr").forEach((row) => {
+            const th = row.querySelector("th, .prodDetSectionEntry");
+            const td = row.querySelector("td, .prodDetAttrValue");
+            if (th && td) {
+              const key = th.textContent.trim().replace(/\s+/g, " ").replace(/:$/, "");
+              const val = td.textContent.trim().replace(/\s+/g, " ");
+              specsMap[key] = val;
+            }
+          });
+        }
+
+        for (const [key, val] of Object.entries(specsMap)) {
+          if (key.toLowerCase().includes("brand")) {
+            result.brand = val.split("\n")[0].trim();
+            break;
           }
-        });
+        }
       }
-
-      // ── PRODUCT OVERVIEW bullets (quick-glance feature boxes) ─
-      // These are the coloured pills on the product page above the fold
-      const overviewSel = "#productOverview_feature_div tr, #poExpander tr";
-      document.querySelectorAll(overviewSel).forEach((row) => {
-        const cells = row.querySelectorAll("td");
-        if (cells.length >= 2) {
-          const key = cells[0].textContent
-            .trim()
-            .replace(/\s+/g, " ")
-            .replace(/:$/, "");
-          const val = cells[1].textContent.trim().replace(/\s+/g, " ");
-          specsMap[key] = val;
-        }
-      });
-
-      // Map known spec keys to our output fields
-      const lookup = (keys) => {
-        for (const k of keys) {
-          for (const [tableKey, val] of Object.entries(specsMap)) {
-            if (tableKey.toLowerCase().includes(k.toLowerCase())) return val;
-          }
-        }
-        return null;
-      };
-
-      if (!result.brand) result.brand = lookup(["brand"]);
-      result.material = lookup(["material"]);
-      result.color = lookup(["color", "colour"]);
-      result.capacity = lookup(["capacity", "volume", "fluid ounce"]);
-      result.itemWeight = lookup(["item weight", "weight"]);
-      result.dimensions = lookup(["dimension", "size"]);
 
       return result;
     });
@@ -196,24 +224,50 @@ async function fetchProductDetails(context, asin) {
   }
 }
 
+async function enrichWithDetails(context, results) {
+  log("🔬", `Phase 2: Enriching ${results.length} ads with product page brand data...`);
+
+  const uniqueAsins = [...new Set(results.map((r) => r.asin))];
+  // Shuffle so we don't hit ASINs in sequential order
+  uniqueAsins.sort(() => Math.random() - 0.5);
+
+  log("📦", `Unique ASINs to fetch: ${uniqueAsins.length}`);
+
+  // ASIN cache — never visit the same product page twice
+  const detailsMap = {};
+
+  for (const asin of uniqueAsins) {
+    const details = await fetchProductDetails(context, asin);
+    detailsMap[asin] = details;
+
+    const wait = randomDelay(3000, 7000);
+    log("⏳", `${asin} → brand: ${details.brand || "?"} | waiting ${(wait / 1000).toFixed(1)}s`);
+    await sleep(wait);
+  }
+
+  // Write brands back — filter out Amazon brands at this stage
+  return results
+    .map((r) => ({
+      ...r,
+      brand: detailsMap[r.asin]?.brand || r.brand,
+    }))
+    .filter((r) => !isAmazonBrand(r.brand));
+}
+
 // ─────────────────────────────────────────────────────────────
-// SEARCH PAGE SCRAPER
-// This is the main extraction logic that runs inside the browser
+// PHASE 1 — SEARCH PAGE SCRAPER
 // ─────────────────────────────────────────────────────────────
 
 async function scrapePage(page, keyword, pageNum) {
-  // amazon.com uses the same URL structure as amazon.in
   const url = `https://www.amazon.com/s?k=${encodeURIComponent(keyword)}&page=${pageNum}`;
   log("➡️", `Page ${pageNum}: ${url}`);
 
   await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60000 });
 
   try {
-    await page.waitForSelector('[data-component-type="s-search-result"]', {
-      timeout: 20000,
-    });
+    await page.waitForSelector('[data-component-type="s-search-result"]', { timeout: 20000 });
   } catch {
-    throw new Error("No search results found — possible block or CAPTCHA");
+    throw new Error("No search results — possible block or CAPTCHA");
   }
 
   // CAPTCHA check
@@ -223,21 +277,20 @@ async function scrapePage(page, keyword, pageNum) {
     .catch(() => false);
   if (isCaptcha) throw new Error("CAPTCHA detected");
 
-  // Scroll to trigger lazy loading of sponsored content
+  // Bot challenge check
+  await checkForBotChallenge(page);
+
+  // Scroll to trigger lazy-loaded sponsored content
   for (let i = 0; i < 4; i++) {
     await page.mouse.wheel(0, 1200);
     await sleep(randomDelay(800, 1800));
   }
   await page.waitForTimeout(2500);
 
-  // ── PAGE EVALUATION (runs inside the browser tab) ──────────
-  // Everything inside page.evaluate() is executed in the browser's
-  // JavaScript context, NOT in Node.js. You cannot access Node
-  // variables directly — that's why keyword/pageNum are passed
-  // as the second argument.
   const ads = await page.evaluate(
     ({ keyword, pageNum }) => {
-      // ── TEXT HELPERS ───────────────────────────────────────
+
+      // ── HELPERS ────────────────────────────────────────────
 
       function cleanText(text) {
         if (!text) return null;
@@ -246,20 +299,10 @@ async function scrapePage(page, keyword, pageNum) {
 
       function cleanTitle(title) {
         if (!title) return null;
-        // The embedded JSON title is sometimes URL-encoded:
-        //   "Portable+Bluetooth+Speaker" → "Portable Bluetooth Speaker"
-        // We try decoding it; if that throws (malformed URI) we use as-is.
         let decoded = title;
         try {
-          // Replace + with space BEFORE decodeURIComponent so %2B stays as +
-          // but literal + signs (used as space in query strings) become spaces
-          if (decoded.includes("+") && !decoded.includes(" ")) {
-            decoded = decoded.replace(/\+/g, " ");
-          }
-          // Decode any remaining %XX sequences
-          if (decoded.includes("%")) {
-            decoded = decodeURIComponent(decoded.replace(/\+/g, " "));
-          }
+          if (decoded.includes("+") && !decoded.includes(" ")) decoded = decoded.replace(/\+/g, " ");
+          if (decoded.includes("%")) decoded = decodeURIComponent(decoded.replace(/\+/g, " "));
         } catch (_) {
           decoded = title.replace(/\+/g, " ");
         }
@@ -267,58 +310,36 @@ async function scrapePage(page, keyword, pageNum) {
           .replace(/Sponsored\s*/gi, "")
           .replace(/Limited time deal\s*/gi, "")
           .replace(/Amazon'?s?\s+Choice\s*/gi, "")
-          .replace(/Climate Pledge Friendly\s*/gi, "")
           .replace(/\s+/g, " ")
           .trim();
       }
 
-      // ── PRIMARY DATA SOURCE: EMBEDDED JSON ────────────────
-      //
-      // Every sponsored card on amazon.com has a link like:
-      //
-      //   <span data-action="s-safe-ajax-modal-trigger"
-      //         data-s-safe-ajax-modal-trigger='{"ajaxUrl":"/af/sp-loom/feedback-form?pl=..."}'>
-      //
-      // The `pl` value is a URL-encoded JSON string. Decoded it looks like:
-      //
-      //   {
-      //     "adPlacementMetaData": { "searchTerms": "Y29mZmVlIG11Zw==", ... },
-      //     "adCreativeMetaData": {
-      //       "adCreativeDetails": [{
-      //         "asin": "B0GC5FZRX3",
-      //         "title": "TILUCK 20 oz Insulated...",
-      //         "priceInfo": { "amount": 13.99, "currencyCode": "USD" },
-      //         "adId": "A06867512OMB8EPCZ35GQ",
-      //         "campaignId": "A09400671XS7SILIM7B4U"
-      //       }]
-      //     }
-      //   }
-      //
-      // This is injected by Amazon's own ad system — very stable.
+      function formatPrice(amount, currencyCode) {
+        if (amount == null) return null;
+        const symbols = { USD: "$", INR: "₹", GBP: "£", EUR: "€" };
+        const symbol = symbols[currencyCode] || currencyCode + " ";
+        return `${symbol}${Number(amount).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+      }
+
+      // ── EMBEDDED JSON (most reliable source) ───────────────
+      // Amazon bakes ad metadata into data-s-safe-ajax-modal-trigger
+      // Contains: asin, title, price, adId, campaignId
 
       function extractFromEmbeddedJson(card) {
         try {
-          const trigger = card.querySelector(
-            "[data-s-safe-ajax-modal-trigger]",
-          );
+          const trigger = card.querySelector("[data-s-safe-ajax-modal-trigger]");
           if (!trigger) return null;
 
-          const rawJson = trigger.getAttribute(
-            "data-s-safe-ajax-modal-trigger",
-          );
+          const rawJson = trigger.getAttribute("data-s-safe-ajax-modal-trigger");
           if (!rawJson) return null;
 
           const parsed = JSON.parse(rawJson);
           const ajaxUrl = parsed.ajaxUrl || "";
-
-          // pl= contains a URL-encoded JSON blob
           const match = ajaxUrl.match(/[?&]pl=([^&]+)/);
           if (!match) return null;
 
           const decoded = decodeURIComponent(match[1]);
           const plData = JSON.parse(decoded);
-
-          // adCreativeDetails is an array; grab first element
           const creative = plData?.adCreativeMetaData?.adCreativeDetails?.[0];
           if (!creative) return null;
 
@@ -326,36 +347,17 @@ async function scrapePage(page, keyword, pageNum) {
             asin: creative.asin || null,
             title: cleanTitle(creative.title) || null,
             price: creative.priceInfo
-              ? formatPrice(
-                  creative.priceInfo.amount,
-                  creative.priceInfo.currencyCode,
-                )
+              ? formatPrice(creative.priceInfo.amount, creative.priceInfo.currencyCode)
               : null,
             adId: creative.adId || null,
             campaignId: creative.campaignId || null,
           };
         } catch (_) {
-          return null; // JSON parse failure — fall through to DOM scraping
+          return null;
         }
       }
 
-      function formatPrice(amount, currencyCode) {
-        if (amount == null) return null;
-        const symbols = { USD: "$", INR: "₹", GBP: "£", EUR: "€" };
-        const symbol = symbols[currencyCode] || currencyCode + " ";
-        // toLocaleString gives comma-separated thousands
-        return `${symbol}${Number(amount).toLocaleString("en-US", {
-          minimumFractionDigits: 2,
-          maximumFractionDigits: 2,
-        })}`;
-      }
-
-      // ── ASIN EXTRACTION ────────────────────────────────────
-      //
-      // Three places to find the ASIN:
-      //   1. data-asin on the card element itself (fastest)
-      //   2. /dp/<ASIN> in the product URL
-      //   3. dp%2F<ASIN> in the encoded sspa click URL
+      // ── ASIN ───────────────────────────────────────────────
 
       function extractAsin(card) {
         const dataAsin = card.getAttribute("data-asin");
@@ -373,20 +375,13 @@ async function scrapePage(page, keyword, pageNum) {
         return null;
       }
 
-      // ── TITLE EXTRACTION (DOM fallback) ───────────────────
-      //
-      // h2 contains the product title on every Amazon search card.
-      // The aria-label on the anchor inside h2 is even cleaner
-      // because it doesn't include badge text (Sponsored, etc.)
+      // ── TITLE ──────────────────────────────────────────────
 
       function extractTitle(card) {
         const h2link = card.querySelector("h2 a");
         if (h2link) {
           const ariaLabel = h2link.getAttribute("aria-label");
-          if (ariaLabel) {
-            // Strip the "Sponsored Ad - " prefix Amazon sometimes adds
-            return cleanTitle(ariaLabel.replace(/^Sponsored Ad - /, "").trim());
-          }
+          if (ariaLabel) return cleanTitle(ariaLabel.replace(/^Sponsored Ad - /, "").trim());
         }
         const h2 = card.querySelector("h2");
         if (h2) {
@@ -396,32 +391,17 @@ async function scrapePage(page, keyword, pageNum) {
         return null;
       }
 
-      // ── PRICE EXTRACTION (DOM fallback) ────────────────────
-      //
-      // .a-price .a-offscreen holds the machine-readable price string
-      // like "$13.99". The offscreen class means it's hidden visually
-      // but present in the DOM for accessibility — perfect for scraping.
+      // ── PRICE ──────────────────────────────────────────────
 
       function extractPrice(card) {
-        // Best: screen-reader price element
         const offscreen = card.querySelector(".a-price .a-offscreen");
         const text = cleanText(offscreen?.textContent);
         if (text && /[\d]/.test(text)) return text;
 
-        // Fallback: assemble from whole + fraction parts
-        const whole = cleanText(
-          card.querySelector(".a-price-whole")?.textContent,
-        );
-        const fraction = cleanText(
-          card.querySelector(".a-price-fraction")?.textContent,
-        );
-        if (whole) {
-          return fraction
-            ? `$${whole.replace(/\.$/, "")}.${fraction}`
-            : `$${whole}`;
-        }
+        const whole = cleanText(card.querySelector(".a-price-whole")?.textContent);
+        const fraction = cleanText(card.querySelector(".a-price-fraction")?.textContent);
+        if (whole) return fraction ? `$${whole.replace(/\.$/, "")}.${fraction}` : `$${whole}`;
 
-        // Last resort: regex scan over visible text
         const raw = card.innerText || "";
         const match = raw.match(/([$₹£€]\s?\d{1,3}(?:,\d{3})*(?:\.\d{2})?)/);
         if (match) return match[1].replace(/\s/, "");
@@ -429,131 +409,29 @@ async function scrapePage(page, keyword, pageNum) {
         return null;
       }
 
-      // ── BRAND EXTRACTION (search page heuristic) ───────────
-      //
-      // PROBLEM: Amazon.com search results don't reliably show brand.
-      // APPROACH: Extract from the URL slug.
-      //
-      // Example URL: /TILUCK-20-Insulated-Stainless-Tumbler/dp/B0GC5FZRX3
-      //                ^^^^^^
-      // The slug is the human-readable product name. The brand is
-      // typically the first 1–2 capitalised words before a stop word
-      // like "for", "with", "wireless", etc.
-      //
-      // This is imperfect (~70% accuracy). For 100% accuracy set
-      // CONFIG.fetchProductDetails = true, which visits each product
-      // page and reads the brand from the structured #bylineInfo element.
-
-      // ── BRAND EXTRACTION ───────────────────────────────────
-      //
-      // THREE strategies in priority order:
-      //
-      // STRATEGY 1 — Extract from clean title (BEST for amazon.com)
-      //   The JSON title is already decoded and accurate.
-      //   Brand is almost always the first capitalised word(s) before
-      //   a stop word or a number. Examples:
-      //     "BassBloom Roar 3 Portable..." → "BassBloom"
-      //     "TILUCK 20 oz Insulated..."    → "TILUCK"
-      //     "Reebok Swiftstrike Running..." → "Reebok"
-      //     "Feethit Mens Slip On..."       → "Feethit"
-      //
-      // STRATEGY 2 — URL slug (sspa URLs are double-encoded)
-      //   The href is: url=%2FBrand-Name%2Fdp%2FASIN
-      //   %2F is /, so after one decodeURIComponent: /Brand-Name/dp/ASIN
-      //   We must handle both double-encoded and single-encoded forms.
-      //
-      // STRATEGY 3 — DOM selectors (byline, brand label)
+      // ── BRAND (search page heuristic) ──────────────────────
+      // ~70% accurate. When fetchProductDetails=true, this gets
+      // overwritten with the accurate brand from the product page.
 
       const STOP_WORDS = new Set([
-        "for",
-        "with",
-        "wireless",
-        "bluetooth",
-        "speaker",
-        "speakers",
-        "headphones",
-        "earbuds",
-        "running",
-        "shoes",
-        "mens",
-        "womens",
-        "men",
-        "women",
-        "portable",
-        "the",
-        "a",
-        "an",
-        "new",
-        "best",
-        "top",
-        "premium",
-        "pro",
-        "ultra",
-        "mini",
-        "max",
-        "plus",
-        "smart",
-        "digital",
-        "electric",
-        "automatic",
-        "manual",
-        "professional",
-        "original",
-        "insulated",
-        "stainless",
-        "steel",
-        "travel",
-        "coffee",
-        "mug",
-        "tumbler",
-        "double",
-        "wall",
-        "vacuum",
-        "pack",
-        "set",
-        "case",
-        "slip",
-        "on",
-        "lightweight",
-        "breathable",
-        "non",
-        "fashion",
-        "casual",
-        "comfortable",
-        "athletic",
-        "sneakers",
-        "shoes",
-        "computer",
-        "wired",
-        "usb",
-        "powered",
-        "rgb",
-        "volume",
-        "waterproof",
-        "outdoor",
-        "party",
-        "large",
-        "stereo",
-        "deep",
-        "bass",
+        "for", "with", "wireless", "bluetooth", "speaker", "speakers",
+        "headphones", "earbuds", "running", "shoes", "mens", "womens",
+        "men", "women", "portable", "the", "a", "an", "new", "best",
+        "top", "premium", "pro", "ultra", "mini", "max", "plus", "smart",
+        "digital", "electric", "automatic", "manual", "professional",
+        "original", "insulated", "stainless", "steel", "travel", "coffee",
+        "mug", "tumbler", "double", "wall", "vacuum", "pack", "set",
+        "case", "slip", "on", "lightweight", "breathable", "non",
+        "fashion", "casual", "comfortable", "athletic", "sneakers",
+        "computer", "wired", "usb", "powered", "rgb", "volume",
+        "waterproof", "outdoor", "party", "large", "stereo", "deep", "bass",
       ]);
 
-      // Words that are definitely not a brand name
       const INVALID_BRAND = [
-        /bought/i,
-        /past month/i,
-        /limited/i,
-        /deal/i,
-        /amazon/i,
-        /choice/i,
-        /climate/i,
-        /rating/i,
-        /stars/i,
-        /delivery/i,
-        /prime/i,
-        /\d+k\+/i,
-        /[$₹£€]/,
-        /^\d+$/,
+        /bought/i, /past month/i, /limited/i, /deal/i,
+        /amazon/i, /choice/i, /climate/i, /rating/i,
+        /stars/i, /delivery/i, /prime/i, /\d+k\+/i,
+        /[$₹£€]/, /^\d+$/,
       ];
 
       function isValidBrand(text) {
@@ -563,50 +441,26 @@ async function scrapePage(page, keyword, pageNum) {
 
       function brandFromTitle(title) {
         if (!title) return null;
-        // Split on spaces; walk forward collecting brand words
-        // Stop when we hit: a stop word, a number, punctuation, or after 1-2 words
         const words = title.split(/\s+/);
         const brandParts = [];
 
         for (const word of words) {
-          // Strip trailing punctuation for the check but keep original
           const clean = word.replace(/[^a-zA-Z0-9]/g, "");
-          if (!clean || clean.length < 1) break;
+          if (!clean) break;
           const lower = clean.toLowerCase();
-
-          // Stop at numbers (20, 30W, 80W, etc.)
           if (/^\d/.test(clean)) break;
-          // Stop at stop words
           if (STOP_WORDS.has(lower)) break;
-          // Stop at generic descriptors even if capitalised
-          if (
-            brandParts.length === 0 &&
-            /^(portable|wired|wireless)/i.test(clean)
-          )
-            break;
+          if (brandParts.length === 0 && /^(portable|wired|wireless)/i.test(clean)) break;
 
           brandParts.push(clean);
 
-          // After 1st word: only continue if 2nd word looks like a brand suffix
-          // (all-caps like "MG II", or compound brand like "BassBloom Roar")
-          // We stop here for most normal brands (Feethit, YIER, Mishansha, etc.)
           if (brandParts.length === 1) {
             const next = words[brandParts.length];
             if (!next) break;
             const nextClean = next.replace(/[^a-zA-Z0-9]/g, "");
             const nextLower = nextClean.toLowerCase();
-            // Continue only if next word is also capitalised AND not a stop word AND not a number
-            const nextIsCapitalised =
-              nextClean &&
-              nextClean[0] === nextClean[0].toUpperCase() &&
-              /[A-Z]/.test(nextClean[0]);
-            if (
-              !nextIsCapitalised ||
-              STOP_WORDS.has(nextLower) ||
-              /^\d/.test(nextClean)
-            )
-              break;
-            // Cap at 2 words total
+            const nextIsCapitalised = nextClean && nextClean[0] === nextClean[0].toUpperCase() && /[A-Z]/.test(nextClean[0]);
+            if (!nextIsCapitalised || STOP_WORDS.has(nextLower) || /^\d/.test(nextClean)) break;
           }
           if (brandParts.length >= 2) break;
         }
@@ -620,28 +474,21 @@ async function scrapePage(page, keyword, pageNum) {
         if (!link) return null;
         const href = link.getAttribute("href") || "";
 
-        // sspa click URL: url=%2FBrand-Name%2Fdp%2FASIN
-        // After one decodeURIComponent, %2F → / giving /Brand-Name/dp/ASIN
         let slug = null;
-
         const sspaMatch = href.match(/[?&]url=([^&]+)/);
         if (sspaMatch) {
           try {
-            const decoded = decodeURIComponent(sspaMatch[1]); // %2F → /
+            const decoded = decodeURIComponent(sspaMatch[1]);
             const m = decoded.match(/^\/([^/]+)\/dp\//);
-            if (m) slug = decodeURIComponent(m[1]); // decode slug itself
-          } catch (_) {}
+            if (m) slug = decodeURIComponent(m[1]);
+          } catch (_) { }
         }
 
-        // Direct href: /Brand-Name/dp/ASIN
         if (!slug) {
           const direct = href.match(/^\/([^/]+)\/dp\//);
           if (direct) {
-            try {
-              slug = decodeURIComponent(direct[1]);
-            } catch (_) {
-              slug = direct[1];
-            }
+            try { slug = decodeURIComponent(direct[1]); }
+            catch (_) { slug = direct[1]; }
           }
         }
 
@@ -682,74 +529,51 @@ async function scrapePage(page, keyword, pageNum) {
 
       function extractBrand(title, card) {
         return (
-          brandFromTitle(title) || // Strategy 1: from decoded title (best)
-          brandFromUrl(card) || // Strategy 2: from URL slug
-          brandFromDom(card) || // Strategy 3: from DOM labels
+          brandFromTitle(title) ||
+          brandFromUrl(card) ||
+          brandFromDom(card) ||
           "Unknown"
         );
       }
 
       // ── SPONSORED DETECTION ────────────────────────────────
-      //
-      // A card is sponsored if ANY of these are true:
-      //   1. Has a "Sponsored" aria-label element
-      //   2. Has the .puis-sponsored-label-text class (amazon.com label)
-      //   3. Has a data-s-safe-ajax-modal-trigger attr (feedback link
-      //      only exists on sponsored cards)
-      //   4. Contains a span with exactly the text "Sponsored"
-      //
-      // We check all 4 because Amazon A/B tests different markup.
+      // Check all known patterns — Amazon A/B tests different markup
 
       function isSponsored(card) {
         if (card.querySelector('[aria-label="Sponsored"]')) return true;
         if (card.querySelector(".puis-sponsored-label-text")) return true;
         if (card.querySelector(".s-sponsored-label-text")) return true;
         if (card.querySelector("[data-s-safe-ajax-modal-trigger]")) return true;
-        // text scan — slower but catches edge cases
         const spans = card.querySelectorAll("span");
         for (const s of spans) {
-          if (s.childElementCount === 0 && s.textContent.trim() === "Sponsored")
-            return true;
+          if (s.childElementCount === 0 && s.textContent.trim() === "Sponsored") return true;
         }
         return false;
       }
 
-      // ── RATING & REVIEWS ───────────────────────────────────
+      // ── RATING + REVIEWS ───────────────────────────────────
 
       function extractRating(card) {
         const el = card.querySelector(".a-icon-alt");
         if (!el) return null;
-        const text = cleanText(el.textContent);
-        // "4.6 out of 5 stars" → "4.6"
-        return text?.match(/^[\d.]+/)?.[0] || null;
+        return cleanText(el.textContent)?.match(/^[\d.]+/)?.[0] || null;
       }
 
       function extractReviewCount(card) {
-        // aria-label="342 ratings" is the most reliable
         const el = card.querySelector('[aria-label$=" ratings"] .a-size-mini');
-        if (el)
-          return cleanText(el.textContent)?.replace(/[()]/g, "").trim() || null;
-
-        // Fallback: underline text (the number link next to stars)
+        if (el) return cleanText(el.textContent)?.replace(/[()]/g, "").trim() || null;
         const underline = card.querySelector(".s-underline-text");
         if (underline) {
-          const text = cleanText(underline.textContent)
-            ?.replace(/[()]/g, "")
-            .trim();
-          // Make sure it's a number
+          const text = cleanText(underline.textContent)?.replace(/[()]/g, "").trim();
           if (text && /^\d[\d,]*$/.test(text)) return text;
         }
         return null;
       }
 
       // ── MAIN LOOP ──────────────────────────────────────────
-      // Iterate every search result card, detect if sponsored,
-      // extract all fields, push to results array.
 
       const results = [];
-      const allCards = document.querySelectorAll(
-        '[data-component-type="s-search-result"]',
-      );
+      const allCards = document.querySelectorAll('[data-component-type="s-search-result"]');
 
       allCards.forEach((card, index) => {
         if (!isSponsored(card)) return;
@@ -757,50 +581,38 @@ async function scrapePage(page, keyword, pageNum) {
         const asin = extractAsin(card);
         if (!asin || asin.length < 5) return;
 
-        // Try embedded JSON first — most accurate
         const fromJson = extractFromEmbeddedJson(card);
 
         const title = fromJson?.title || extractTitle(card);
         if (!title || title.length < 5) return;
 
         const price = fromJson?.price || extractPrice(card);
-        const brand = extractBrand(title, card); // title-first strategy
+        const brand = extractBrand(title, card);
         const rating = extractRating(card);
         const reviewCount = extractReviewCount(card);
 
-        // Product URL — we build a clean canonical URL from the ASIN
-        // This avoids the messy /sspa/click?... tracking URL
-        const productUrl = `https://www.amazon.com/dp/${asin}`;
+        // "200+ bought in past month" badge
+        const boughtBadge = card.querySelector(".a-size-base.a-color-secondary");
+        const boughtText = boughtBadge ? cleanText(boughtBadge.textContent) : null;
+        const boughtMatch = boughtText?.match(/([\d,]+\+?\s*(?:K\+)?)\s+bought/i);
+        const monthlyBought = boughtMatch ? boughtMatch[1] : null;
 
-        // Image URL — blocked during scraping for speed, may be null
         const img = card.querySelector("img.s-image");
         const imageUrl = img?.getAttribute("src") || null;
-
-        // "200+ bought in past month" badge text
-        const boughtBadge = card.querySelector(
-          ".a-size-base.a-color-secondary",
-        );
-        const boughtText = boughtBadge
-          ? cleanText(boughtBadge.textContent)
-          : null;
-        const boughtMatch = boughtText?.match(
-          /([\d,]+\+?\s*(?:K\+)?)\s+bought/i,
-        );
-        const monthlyBought = boughtMatch ? boughtMatch[1] : null;
 
         results.push({
           keyword,
           page: pageNum,
           position: index + 1,
           asin,
-          brand: brand,
+          brand,                          // ~70% accurate from search page
           title,
           price,
           rating,
           reviewCount,
           monthlyBought,
           imageUrl,
-          productUrl,
+          productUrl: `https://www.amazon.com/dp/${asin}`,
           adId: fromJson?.adId || null,
           campaignId: fromJson?.campaignId || null,
           dataSource: fromJson ? "embedded_json" : "dom_scrape",
@@ -823,9 +635,6 @@ async function scrapePage(page, keyword, pageNum) {
 async function scrapeWithRetry(context, keyword, pageNum, attempt = 1) {
   const page = await context.newPage();
 
-  // Abort images/fonts/media — we don't need them and they slow things down.
-  // NOTE: if you set fetchProductDetails=false and want imageUrls,
-  // remove "image" from this list.
   await page.route("**/*", (route) => {
     const type = route.request().resourceType();
     if (["image", "font", "media"].includes(type)) route.abort();
@@ -837,13 +646,8 @@ async function scrapeWithRetry(context, keyword, pageNum, attempt = 1) {
     const data = await scrapePage(page, keyword, pageNum);
     await page.close();
 
-    const fromJson = data.filter(
-      (d) => d.dataSource === "embedded_json",
-    ).length;
-    log(
-      "✅",
-      `Found ${data.length} ads (${fromJson} via JSON, ${data.length - fromJson} via DOM)`,
-    );
+    const fromJson = data.filter((d) => d.dataSource === "embedded_json").length;
+    log("✅", `Found ${data.length} ads (${fromJson} via JSON, ${data.length - fromJson} via DOM)`);
     return data;
   } catch (err) {
     await page.close();
@@ -860,58 +664,58 @@ async function scrapeWithRetry(context, keyword, pageNum, attempt = 1) {
 }
 
 // ─────────────────────────────────────────────────────────────
-// OPTIONAL: ENRICH WITH PRODUCT DETAIL PAGE DATA
-// Visits each unique ASIN's product page to get accurate brand.
-// Controlled by CONFIG.fetchProductDetails.
+// AGGREGATION — brand prospect ranking
 // ─────────────────────────────────────────────────────────────
 
-async function enrichWithDetails(context, results) {
-  log("🔬", `Enriching ${results.length} ads with product detail data...`);
+function aggregateBrands(results) {
+  const brandMap = {};
 
-  // Only visit each ASIN once, even if it appeared in multiple searches
-  const uniqueAsins = [...new Set(results.map((r) => r.asin))];
-  log("📦", `Unique ASINs to fetch: ${uniqueAsins.length}`);
+  for (const ad of results) {
+    const brand = ad.brand;
+    if (!brand || brand === "Unknown") continue;
+    if (isAmazonBrand(brand)) continue;
 
-  const detailsMap = {};
-  for (const asin of uniqueAsins) {
-    const details = await fetchProductDetails(context, asin);
-    detailsMap[asin] = details;
+    if (!brandMap[brand]) {
+      brandMap[brand] = {
+        brand,
+        appearances: 0,
+        keywords_targeted: new Set(),
+        positions: [],
+        asins: new Set(),
+      };
+    }
 
-    const wait = randomDelay(1500, 3500);
-    log(
-      "⏳",
-      `Fetched ${asin} → brand: ${details.brand || "?"} | waiting ${(wait / 1000).toFixed(1)}s`,
-    );
-    await sleep(wait);
+    brandMap[brand].appearances++;
+    brandMap[brand].keywords_targeted.add(ad.keyword);
+    brandMap[brand].positions.push(ad.position);
+    brandMap[brand].asins.add(ad.asin);
   }
 
-  // Merge detail data back into each result row
-  return results.map((r) => ({
-    ...r,
-    brand: detailsMap[r.asin]?.brand || r.brand,
-    material: detailsMap[r.asin]?.material || null,
-    color: detailsMap[r.asin]?.color || null,
-    capacity: detailsMap[r.asin]?.capacity || null,
-    itemWeight: detailsMap[r.asin]?.itemWeight || null,
-    dimensions: detailsMap[r.asin]?.dimensions || null,
-  }));
+  return Object.values(brandMap)
+    .map((b) => ({
+      brand: b.brand,
+      appearances: b.appearances,
+      keywords_targeted: b.keywords_targeted.size,
+      avg_position: (b.positions.reduce((a, c) => a + c, 0) / b.positions.length).toFixed(1),
+      best_position: Math.min(...b.positions),
+      unique_asins: b.asins.size,
+    }))
+    .sort((a, b) => b.appearances - a.appearances);
 }
 
 // ─────────────────────────────────────────────────────────────
-// SAVE RESULTS
+// SAVE
 // ─────────────────────────────────────────────────────────────
 
-async function saveResults(results) {
+async function saveResults(results, ranked) {
   ensureOutputDir();
   const timestamp = Date.now();
 
-  const jsonFile = path.join(
-    CONFIG.outputDir,
-    `amazon_com_ads_${timestamp}.json`,
-  );
+  // Raw ads
+  const jsonFile = path.join(CONFIG.outputDir, `amazon_ads_raw_${timestamp}.json`);
   fs.writeFileSync(jsonFile, JSON.stringify(results, null, 2));
 
-  // Build CSV columns — include detail columns only if we fetched them
+  // Raw ads CSV
   const hasDetails = results.some((r) => r.material);
   const csvColumns = [
     { id: "keyword", title: "Keyword" },
@@ -924,15 +728,6 @@ async function saveResults(results) {
     { id: "rating", title: "Rating" },
     { id: "reviewCount", title: "Reviews" },
     { id: "monthlyBought", title: "Bought/Month" },
-    ...(hasDetails
-      ? [
-          { id: "material", title: "Material" },
-          { id: "color", title: "Color" },
-          { id: "capacity", title: "Capacity" },
-          { id: "itemWeight", title: "Item Weight" },
-          { id: "dimensions", title: "Dimensions" },
-        ]
-      : []),
     { id: "productUrl", title: "Product URL" },
     { id: "adId", title: "Ad ID" },
     { id: "campaignId", title: "Campaign ID" },
@@ -940,17 +735,26 @@ async function saveResults(results) {
     { id: "timestamp", title: "Timestamp" },
   ];
 
-  const csvFile = path.join(
-    CONFIG.outputDir,
-    `amazon_com_ads_${timestamp}.csv`,
-  );
-  const csvWriter = createObjectCsvWriter({
-    path: csvFile,
-    header: csvColumns,
-  });
+  const csvFile = path.join(CONFIG.outputDir, `amazon_ads_raw_${timestamp}.csv`);
+  const csvWriter = createObjectCsvWriter({ path: csvFile, header: csvColumns });
   await csvWriter.writeRecords(results);
 
-  return { jsonFile, csvFile };
+  // Prospect list CSV
+  const prospectFile = path.join(CONFIG.outputDir, `amazon_prospects_${timestamp}.csv`);
+  const prospectWriter = createObjectCsvWriter({
+    path: prospectFile,
+    header: [
+      { id: "brand", title: "Brand" },
+      { id: "appearances", title: "Appearances" },
+      { id: "keywords_targeted", title: "Keywords Targeted" },
+      { id: "avg_position", title: "Avg Position" },
+      { id: "best_position", title: "Best Position" },
+      { id: "unique_asins", title: "Unique ASINs" },
+    ],
+  });
+  await prospectWriter.writeRecords(ranked);
+
+  return { jsonFile, csvFile, prospectFile };
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -959,39 +763,33 @@ async function saveResults(results) {
 
 async function main() {
   const keywords = loadKeywords();
-  log(
-    "🚀",
-    `Starting amazon.com scrape: ${keywords.length} keywords × ${CONFIG.pagesPerKeyword} pages`,
-  );
+  if (keywords.length === 0) {
+    log("❌", "No keywords found. Add them to CONFIG.keywords or keywords.txt");
+    process.exit(1);
+  }
+
+  log("🚀", `Starting scrape: ${keywords.length} keywords × ${CONFIG.pagesPerKeyword} page(s)`);
   ensureOutputDir();
 
   const browser = await chromium.launch({
     headless: CONFIG.headless,
     slowMo: 50,
-    args: [
-      "--no-sandbox",
-      "--disable-blink-features=AutomationControlled",
-      "--disable-web-security",
-    ],
+    args: ["--no-sandbox", "--disable-blink-features=AutomationControlled"],
   });
 
   let allResults = [];
+
+  // ── Phase 1: Search pages ───────────────────────────────────
+  log("🔎", "Phase 1: Scraping search pages...");
 
   for (const keyword of keywords) {
     log("🔎", `─── Keyword: "${keyword}" ───`);
 
     const context = await browser.newContext({
       viewport: { width: 1366, height: 768 },
-      // Mimic a real Chrome browser on Windows
-      userAgent:
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+      userAgent: randomUA(),               // ← rotated every keyword
       locale: "en-US",
       ...(CONFIG.proxy ? { proxy: { server: CONFIG.proxy } } : {}),
-    });
-
-    // Hide Playwright's webdriver fingerprint
-    await context.addInitScript(() => {
-      Object.defineProperty(navigator, "webdriver", { get: () => undefined });
     });
 
     for (let pageNum = 1; pageNum <= CONFIG.pagesPerKeyword; pageNum++) {
@@ -1000,24 +798,9 @@ async function main() {
 
       if (pageNum < CONFIG.pagesPerKeyword) {
         const wait = randomDelay();
-        log(
-          "⏳",
-          `Waiting ${(wait / 1000).toFixed(1)}s before page ${pageNum + 1}`,
-        );
+        log("⏳", `Waiting ${(wait / 1000).toFixed(1)}s before next page`);
         await sleep(wait);
       }
-    }
-
-    // ── OPTIONALLY enrich with detail page data ─────────────
-    // We do this per-keyword so we can checkpoint after each one.
-    if (CONFIG.fetchProductDetails && allResults.length > 0) {
-      const keywordResults = allResults.filter((r) => r.keyword === keyword);
-      const enriched = await enrichWithDetails(context, keywordResults);
-      // Replace the results for this keyword with enriched versions
-      allResults = [
-        ...allResults.filter((r) => r.keyword !== keyword),
-        ...enriched,
-      ];
     }
 
     await context.close();
@@ -1028,33 +811,55 @@ async function main() {
     await sleep(wait);
   }
 
-  // ── DEDUPLICATE ────────────────────────────────────────────
+  // Dedupe
   const before = allResults.length;
   allResults = dedupeAds(allResults);
   log("🧹", `Deduped: ${before} → ${allResults.length} ads`);
 
-  // ── SAVE ───────────────────────────────────────────────────
-  const { jsonFile, csvFile } = await saveResults(allResults);
+  // ── Phase 2: Product page enrichment (optional) ─────────────
+  if (CONFIG.fetchProductDetails && allResults.length > 0) {
+    log("🔬", "Phase 2: Enriching with product page brand data...");
 
-  // ── STATS ──────────────────────────────────────────────────
+    const enrichContext = await browser.newContext({
+      viewport: { width: 1366, height: 768 },
+      userAgent: randomUA(),
+      locale: "en-US",
+      ...(CONFIG.proxy ? { proxy: { server: CONFIG.proxy } } : {}),
+    });
+
+    allResults = await enrichWithDetails(enrichContext, allResults);
+    await enrichContext.close();
+  } else if (!CONFIG.fetchProductDetails) {
+    // Filter Amazon brands even without enrichment
+    allResults = allResults.filter((r) => !isAmazonBrand(r.brand));
+    log("🏷️", "Skipping Phase 2 (set fetchProductDetails: true to enable)");
+  }
+
+  // ── Aggregate + rank ────────────────────────────────────────
+  const ranked = aggregateBrands(allResults);
+
+  console.log("\n📊 TOP AD SPENDERS:");
+  console.table(ranked.slice(0, 20));
+
+  // ── Save ────────────────────────────────────────────────────
+  const { jsonFile, csvFile, prospectFile } = await saveResults(allResults, ranked);
+
+  // ── Stats ───────────────────────────────────────────────────
   const total = allResults.length;
   const withPrice = allResults.filter((r) => r.price).length;
-  const withBrand = allResults.filter(
-    (r) => r.brand && r.brand !== "PENDING" && r.brand !== "Unknown",
-  ).length;
-  const fromJson = allResults.filter(
-    (r) => r.dataSource === "embedded_json",
-  ).length;
+  const withBrand = allResults.filter((r) => r.brand && r.brand !== "Unknown").length;
+  const fromJson = allResults.filter((r) => r.dataSource === "embedded_json").length;
 
   console.log("\n══════════════════════════════════════════");
-  console.log("  SCRAPE COMPLETE — amazon.com");
+  console.log("  SCRAPE COMPLETE");
   console.log("══════════════════════════════════════════");
-  console.log(`  Total ads      : ${total}`);
-  console.log(`  Has price      : ${withPrice} (${pct(withPrice, total)}%)`);
-  console.log(`  Has brand      : ${withBrand} (${pct(withBrand, total)}%)`);
-  console.log(`  From JSON      : ${fromJson}  (${pct(fromJson, total)}%)`);
-  console.log(`  JSON output    : ${jsonFile}`);
-  console.log(`  CSV output     : ${csvFile}`);
+  console.log(`  Total ads       : ${total}`);
+  console.log(`  Has price       : ${withPrice} (${pct(withPrice, total)}%)`);
+  console.log(`  Has brand       : ${withBrand} (${pct(withBrand, total)}%)`);
+  console.log(`  From JSON       : ${fromJson} (${pct(fromJson, total)}%)`);
+  console.log(`  Raw JSON        : ${jsonFile}`);
+  console.log(`  Raw CSV         : ${csvFile}`);
+  console.log(`  Prospect list   : ${prospectFile}`);
   console.log("══════════════════════════════════════════\n");
 
   await browser.close();
